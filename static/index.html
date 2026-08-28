@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Control de Estacionamiento</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>🅿️ Control de Estacionamiento</h1>
+    <div id="disponibilidad" class="disponibilidad">Cargando disponibilidad...</div>
+  </header>
+
+  <main>
+    <div class="tarjetas">
+      <!-- INGRESO -->
+      <section class="tarjeta tarjeta-ingreso">
+        <h2>Ingreso de vehículo</h2>
+        <p class="ayuda">Anota la patente cuando el auto llega.</p>
+        <form id="form-ingreso">
+          <input
+            type="text"
+            id="patente-ingreso"
+            placeholder="Ej: ABCD12"
+            autocomplete="off"
+            required
+          />
+          <button type="submit">Registrar ingreso</button>
+        </form>
+        <div id="resultado-ingreso" class="resultado"></div>
+      </section>
+
+      <!-- SALIDA -->
+      <section class="tarjeta tarjeta-salida">
+        <h2>Salida de vehículo</h2>
+        <p class="ayuda">Anota la misma patente cuando el auto se retira.</p>
+        <form id="form-salida">
+          <input
+            type="text"
+            id="patente-salida"
+            placeholder="Ej: ABCD12"
+            autocomplete="off"
+            required
+          />
+          <button type="submit">Calcular y cobrar</button>
+        </form>
+        <div id="resultado-salida" class="resultado"></div>
+      </section>
+    </div>
+
+    <!-- LISTA DE AUTOS DENTRO -->
+    <section class="tarjeta tarjeta-activos">
+      <h2>Vehículos actualmente dentro</h2>
+      <table id="tabla-activos">
+        <thead>
+          <tr>
+            <th>Patente</th>
+            <th>Hora de ingreso</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <p id="sin-activos" class="ayuda" style="display:none;">No hay vehículos dentro en este momento.</p>
+    </section>
+  </main>
+
+  <script src="script.js"></script>
+</body>
+</html>

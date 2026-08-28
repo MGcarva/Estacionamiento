@@ -1,0 +1,147 @@
+// ---------------------------------------------------------------
+// Formateo de pesos chilenos, sin decimales
+// ---------------------------------------------------------------
+function formatearPesos(valor) {
+  return new Intl.NumberFormat("es-CL", {
+    style: "currency",
+    currency: "CLP",
+  }).format(valor);
+}
+
+function formatearHora(isoString) {
+  const fecha = new Date(isoString);
+  return fecha.toLocaleTimeString("es-CL", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+// ---------------------------------------------------------------
+// Indicador de disponibilidad (arriba de todo)
+// ---------------------------------------------------------------
+const elementoDisponibilidad = document.getElementById("disponibilidad");
+
+function actualizarIndicadorDisponibilidad(disponibles, capacidad) {
+  elementoDisponibilidad.textContent = `${disponibles} de ${capacidad} lugares disponibles`;
+
+  let nivel = "nivel-alto";
+  if (disponibles === 0) nivel = "nivel-lleno";
+  else if (disponibles <= capacidad * 0.2) nivel = "nivel-medio"; // 20% o menos libre
+
+  elementoDisponibilidad.className = `disponibilidad ${nivel}`;
+}
+
+// ---------------------------------------------------------------
+// INGRESO
+// ---------------------------------------------------------------
+const formIngreso = document.getElementById("form-ingreso");
+const inputIngreso = document.getElementById("patente-ingreso");
+const resultadoIngreso = document.getElementById("resultado-ingreso");
+
+formIngreso.addEventListener("submit", async (evento) => {
+  evento.preventDefault();
+  const patente = inputIngreso.value.trim();
+  if (!patente) return;
+
+  try {
+    const respuesta = await fetch("/api/ingreso", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ patente }),
+    });
+    const datos = await respuesta.json();
+
+    if (!respuesta.ok) {
+      mostrarResultado(resultadoIngreso, datos.error, "error");
+      return;
+    }
+
+    mostrarResultado(
+      resultadoIngreso,
+      `✅ Ingreso registrado: ${datos.patente} a las ${formatearHora(datos.hora_ingreso)}`,
+      "ok"
+    );
+    inputIngreso.value = "";
+    cargarActivos();
+  } catch (error) {
+    mostrarResultado(resultadoIngreso, "No se pudo conectar con el servidor.", "error");
+  }
+});
+
+// ---------------------------------------------------------------
+// SALIDA
+// ---------------------------------------------------------------
+const formSalida = document.getElementById("form-salida");
+const inputSalida = document.getElementById("patente-salida");
+const resultadoSalida = document.getElementById("resultado-salida");
+
+formSalida.addEventListener("submit", async (evento) => {
+  evento.preventDefault();
+  const patente = inputSalida.value.trim();
+  if (!patente) return;
+
+  try {
+    const respuesta = await fetch("/api/salida", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ patente }),
+    });
+    const datos = await respuesta.json();
+
+    if (!respuesta.ok) {
+      mostrarResultado(resultadoSalida, datos.error, "error");
+      return;
+    }
+
+    resultadoSalida.className = "resultado ok";
+    resultadoSalida.style.display = "block";
+    resultadoSalida.innerHTML = `
+      <div>Patente: <strong>${datos.patente}</strong></div>
+      <div>Ingreso: ${formatearHora(datos.hora_ingreso)} — Salida: ${formatearHora(datos.hora_salida)}</div>
+      <div>Tiempo cobrado: ${datos.minutos_cobrados} minuto(s)</div>
+      <div class="valor">${formatearPesos(datos.valor_cobrado)}</div>
+    `;
+    inputSalida.value = "";
+    cargarActivos();
+  } catch (error) {
+    mostrarResultado(resultadoSalida, "No se pudo conectar con el servidor.", "error");
+  }
+});
+
+function mostrarResultado(elemento, mensaje, tipo) {
+  elemento.className = `resultado ${tipo}`;
+  elemento.style.display = "block";
+  elemento.textContent = mensaje;
+}
+
+// ---------------------------------------------------------------
+// LISTA DE VEHÍCULOS DENTRO
+// ---------------------------------------------------------------
+async function cargarActivos() {
+  const cuerpoTabla = document.querySelector("#tabla-activos tbody");
+  const mensajeVacio = document.getElementById("sin-activos");
+
+  try {
+    const respuesta = await fetch("/api/activos");
+    const datos = await respuesta.json();
+
+    actualizarIndicadorDisponibilidad(datos.disponibles, datos.capacidad);
+
+    cuerpoTabla.innerHTML = "";
+
+    if (datos.vehiculos.length === 0) {
+      mensajeVacio.style.display = "block";
+      return;
+    }
+    mensajeVacio.style.display = "none";
+
+    for (const auto of datos.vehiculos) {
+      const fila = document.createElement("tr");
+      fila.innerHTML = `<td>${auto.patente}</td><td>${formatearHora(auto.hora_ingreso)}</td>`;
+      cuerpoTabla.appendChild(fila);
+    }
+  } catch (error) {
+    console.error("No se pudo cargar la lista de vehículos activos:", error);
+  }
+}
+
+// Cargar al abrir la página y refrescar cada 30 segundos
+cargarActivos();
+setInterval(cargarActivos, 30000);
