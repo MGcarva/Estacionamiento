@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import secrets
+import threading
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from io import BytesIO
@@ -52,6 +53,9 @@ ZONA_HORARIA = ZoneInfo(os.getenv("TIMEZONE", "America/Santiago"))  # para inter
 APP_USERNAME = os.getenv("APP_USERNAME", "admin")
 APP_PASSWORD = os.getenv("APP_PASSWORD")  # clave compartida para entrar al sistema
 
+MAX_INTENTOS_FALLIDOS = 5
+BLOQUEO_MINUTOS = 10
+
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError(
         "Faltan SUPABASE_URL o SUPABASE_SERVICE_KEY. Revisa tu archivo .env"
@@ -69,11 +73,57 @@ app = Flask(__name__, static_folder="static", static_url_path="")
 
 
 # ---------------------------------------------------------------
+# Protección contra fuerza bruta: 5 intentos fallidos bloquean la IP
+# por 10 minutos. Se guarda en memoria (alcanza para un solo proceso
+# como este; se reinicia si el servidor se reinicia).
+# ---------------------------------------------------------------
+_intentos_lock = threading.Lock()
+_intentos_fallidos: dict[str, dict] = {}  # ip -> {"conteo": int, "bloqueado_hasta": datetime | None}
+
+
+def _obtener_bloqueo(ip: str) -> datetime | None:
+    """Si la IP está bloqueada devuelve hasta cuándo; si el bloqueo ya venció, lo limpia."""
+    with _intentos_lock:
+        estado = _intentos_fallidos.get(ip)
+        if not estado or not estado["bloqueado_hasta"]:
+            return None
+        if datetime.now(timezone.utc) >= estado["bloqueado_hasta"]:
+            del _intentos_fallidos[ip]
+            return None
+        return estado["bloqueado_hasta"]
+
+
+def _registrar_intento_fallido(ip: str) -> None:
+    with _intentos_lock:
+        estado = _intentos_fallidos.setdefault(ip, {"conteo": 0, "bloqueado_hasta": None})
+        estado["conteo"] += 1
+        if estado["conteo"] >= MAX_INTENTOS_FALLIDOS:
+            estado["bloqueado_hasta"] = datetime.now(timezone.utc) + timedelta(minutes=BLOQUEO_MINUTOS)
+            logger.warning(f"IP {ip} bloqueada {BLOQUEO_MINUTOS} min por {estado['conteo']} intentos fallidos")
+
+
+def _limpiar_intentos(ip: str) -> None:
+    with _intentos_lock:
+        _intentos_fallidos.pop(ip, None)
+
+
+# ---------------------------------------------------------------
 # Autenticación: todo el sitio queda detrás de un usuario/clave
 # compartidos, porque las acciones mueven dinero real.
 # ---------------------------------------------------------------
 @app.before_request
 def exigir_autenticacion():
+    ip = request.remote_addr or "desconocida"
+
+    bloqueado_hasta = _obtener_bloqueo(ip)
+    if bloqueado_hasta:
+        segundos_restantes = max(int((bloqueado_hasta - datetime.now(timezone.utc)).total_seconds()), 1)
+        return Response(
+            f"Demasiados intentos fallidos. Intenta de nuevo en {math.ceil(segundos_restantes / 60)} minutos.",
+            429,
+            {"Retry-After": str(segundos_restantes)},
+        )
+
     auth = request.authorization
     credenciales_ok = (
         auth
@@ -81,11 +131,18 @@ def exigir_autenticacion():
         and secrets.compare_digest(auth.password, APP_PASSWORD)
     )
     if not credenciales_ok:
+        # Solo cuenta como intento fallido si mandó credenciales incorrectas;
+        # la primera petición sin header Authorization (antes de que el
+        # navegador muestre el diálogo) no debe consumir intentos.
+        if auth is not None:
+            _registrar_intento_fallido(ip)
         return Response(
             "Acceso no autorizado",
             401,
             {"WWW-Authenticate": 'Basic realm="Estacionamiento"'},
         )
+
+    _limpiar_intentos(ip)
 
 
 # ---------------------------------------------------------------
@@ -248,6 +305,83 @@ def salida():
 
     return jsonify({
         **actualizado.data[0],
+        "capacidad": CAPACIDAD_TOTAL,
+        "disponibles": CAPACIDAD_TOTAL - contar_ocupados(),
+    }), 200
+
+
+# ---------------------------------------------------------------
+# Corrige la patente de un vehículo activo (typo al ingresarlo).
+# Solo se puede editar mientras siga activo: una vez que salió, el
+# registro pasa a ser historial y no se toca.
+# ---------------------------------------------------------------
+@app.route("/api/activos/<int:id>", methods=["PATCH"])
+@manejar_errores_db
+def editar_activo(id):
+    body = request.get_json(silent=True) or {}
+    nueva_patente = normalizar_patente(body.get("patente", ""))
+
+    if not nueva_patente:
+        return jsonify({"error": "Debes indicar la patente"}), 400
+
+    registro = (
+        supabase.table("estacionamientos")
+        .select("id, estado")
+        .eq("id", id)
+        .execute()
+    )
+    if not registro.data:
+        return jsonify({"error": "No existe ese registro"}), 404
+    if registro.data[0]["estado"] != "activo":
+        return jsonify({"error": "Solo se puede corregir la patente de un vehículo activo"}), 409
+
+    duplicado = (
+        supabase.table("estacionamientos")
+        .select("id")
+        .eq("patente", nueva_patente)
+        .eq("estado", "activo")
+        .neq("id", id)
+        .execute()
+    )
+    if duplicado.data:
+        return jsonify({"error": f"Ya hay un vehículo activo con la patente {nueva_patente}"}), 409
+
+    actualizado = (
+        supabase.table("estacionamientos")
+        .update({"patente": nueva_patente})
+        .eq("id", id)
+        .execute()
+    )
+
+    logger.info(f"EDITAR id={id} patente_nueva={nueva_patente}")
+
+    return jsonify(actualizado.data[0]), 200
+
+
+# ---------------------------------------------------------------
+# Anula un ingreso activo mal registrado: como nunca se cobró, se
+# elimina el registro (no queda como "finalizado" con valor $0, que
+# ensuciaría el reporte) y el lugar queda libre de inmediato.
+# ---------------------------------------------------------------
+@app.route("/api/activos/<int:id>", methods=["DELETE"])
+@manejar_errores_db
+def cancelar_activo(id):
+    registro = (
+        supabase.table("estacionamientos")
+        .select("id, estado, patente")
+        .eq("id", id)
+        .execute()
+    )
+    if not registro.data:
+        return jsonify({"error": "No existe ese registro"}), 404
+    if registro.data[0]["estado"] != "activo":
+        return jsonify({"error": "Solo se puede anular un vehículo activo"}), 409
+
+    supabase.table("estacionamientos").delete().eq("id", id).execute()
+
+    logger.info(f"ANULAR id={id} patente={registro.data[0]['patente']}")
+
+    return jsonify({
         "capacidad": CAPACIDAD_TOTAL,
         "disponibles": CAPACIDAD_TOTAL - contar_ocupados(),
     }), 200

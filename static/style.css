@@ -185,3 +185,32 @@ th { color: #6b7a86; font-weight: 600; font-size: 0.85rem; }
 .tarjeta-reporte button[type="submit"] {
   background: var(--texto);
 }
+
+.celda-acciones {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.btn-icono {
+  padding: 0.3rem 0.5rem;
+  font-size: 0.95rem;
+  line-height: 1;
+  background: var(--gris-fondo);
+  border: 1px solid var(--gris-borde);
+  color: var(--texto);
+}
+
+.btn-icono:hover {
+  background: var(--gris-borde);
+}
+
+.input-edicion {
+  padding: 0.3rem 0.5rem;
+  font-size: 1rem;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  border: 2px solid var(--gris-borde);
+  border-radius: 6px;
+  width: 100%;
+  max-width: 140px;
+}
