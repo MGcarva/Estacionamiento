@@ -1,12 +1,13 @@
 """
 Sistema de estacionamiento — backend Flask
 --------------------------------------------
-Expone 4 endpoints que usa la interfaz web (static/index.html):
+Expone estos endpoints que usa la interfaz web (static/index.html):
 
   POST /api/ingreso   { "patente": "ABCD12" }  -> registra la hora de entrada
   POST /api/salida     { "patente": "ABCD12" }  -> calcula el valor y cierra el registro
   GET  /api/activos                             -> lista de autos dentro + disponibilidad
   GET  /api/disponibilidad                       -> solo el conteo de lugares libres
+  GET  /api/reporte?desde=YYYY-MM-DD&hasta=YYYY-MM-DD -> descarga un Excel con el detalle
 
 La tarifa se cobra por minuto, redondeando cualquier fracción de
 segundo hacia arriba (61 segundos = se cobran 2 minutos), con un
@@ -17,14 +18,27 @@ La disponibilidad NO se guarda en una columna aparte: se calcula
 contando cuántos registros de la tabla `estacionamientos` están en
 estado 'activo' ahora mismo, y restándolo a CAPACIDAD_TOTAL. Así
 nunca se puede desincronizar el número mostrado del dato real.
+
+Todo el sitio (frontend + API) queda detrás de HTTP Basic Auth con un
+usuario/clave compartidos (APP_USERNAME / APP_PASSWORD), ya que expone
+operaciones que mueven dinero real.
 """
 
+import logging
 import math
 import os
-from datetime import datetime, timezone
+import secrets
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+from io import BytesIO
+from zoneinfo import ZoneInfo
 
+import httpx
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory
+from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
+from postgrest.exceptions import APIError
 from supabase import Client, create_client
 
 load_dotenv()
@@ -33,15 +47,66 @@ SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY")  # service_role key: solo vive en el servidor
 TARIFA_MINUTO = float(os.getenv("TARIFA_MINUTO", "30"))  # $30 por minuto por defecto
 CAPACIDAD_TOTAL = int(os.getenv("CAPACIDAD_TOTAL", "20"))  # cantidad de lugares del estacionamiento
+ZONA_HORARIA = ZoneInfo(os.getenv("TIMEZONE", "America/Santiago"))  # para interpretar los rangos del reporte
+
+APP_USERNAME = os.getenv("APP_USERNAME", "admin")
+APP_PASSWORD = os.getenv("APP_PASSWORD")  # clave compartida para entrar al sistema
 
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError(
         "Faltan SUPABASE_URL o SUPABASE_SERVICE_KEY. Revisa tu archivo .env"
     )
 
+if not APP_PASSWORD:
+    raise RuntimeError("Falta APP_PASSWORD. Revisa tu archivo .env")
+
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("estacionamiento")
+
 app = Flask(__name__, static_folder="static", static_url_path="")
+
+
+# ---------------------------------------------------------------
+# Autenticación: todo el sitio queda detrás de un usuario/clave
+# compartidos, porque las acciones mueven dinero real.
+# ---------------------------------------------------------------
+@app.before_request
+def exigir_autenticacion():
+    auth = request.authorization
+    credenciales_ok = (
+        auth
+        and secrets.compare_digest(auth.username, APP_USERNAME)
+        and secrets.compare_digest(auth.password, APP_PASSWORD)
+    )
+    if not credenciales_ok:
+        return Response(
+            "Acceso no autorizado",
+            401,
+            {"WWW-Authenticate": 'Basic realm="Estacionamiento"'},
+        )
+
+
+# ---------------------------------------------------------------
+# Envuelve cada endpoint para que una caída de Supabase (red, API)
+# devuelva un mensaje claro en vez de un 500 crudo.
+# ---------------------------------------------------------------
+def manejar_errores_db(f):
+    @wraps(f)
+    def decorador(*args, **kwargs):
+        try:
+            return f(*args, **kwargs)
+        except (APIError, httpx.HTTPError) as error:
+            logger.error(f"Error de conexión con Supabase en {f.__name__}: {error}")
+            return jsonify({
+                "error": "No se pudo conectar con la base de datos. Intenta de nuevo en unos segundos."
+            }), 503
+        except Exception as error:
+            logger.error(f"Error inesperado en {f.__name__}: {error}", exc_info=True)
+            return jsonify({"error": "Ocurrió un error inesperado. Intenta de nuevo."}), 500
+
+    return decorador
 
 
 def normalizar_patente(patente: str) -> str:
@@ -54,6 +119,13 @@ def calcular_minutos(hora_ingreso: datetime, hora_salida: datetime) -> int:
     segundos = (hora_salida - hora_ingreso).total_seconds()
     minutos = math.ceil(segundos / 60)
     return max(minutos, 1)  # cobro mínimo: 1 minuto, aunque el auto haya estado 5 segundos
+
+
+def formatear_para_excel(valor_iso: str | None):
+    """Convierte un timestamp ISO en UTC a hora local sin tz (openpyxl no acepta datetimes con tz)."""
+    if not valor_iso:
+        return None
+    return datetime.fromisoformat(valor_iso).astimezone(ZONA_HORARIA).replace(tzinfo=None)
 
 
 def contar_ocupados() -> int:
@@ -79,6 +151,7 @@ def index():
 # Ingreso: se anota la patente y queda registrada la hora actual
 # ---------------------------------------------------------------
 @app.route("/api/ingreso", methods=["POST"])
+@manejar_errores_db
 def ingreso():
     body = request.get_json(silent=True) or {}
     patente = normalizar_patente(body.get("patente", ""))
@@ -122,6 +195,8 @@ def ingreso():
     respuesta["disponibles"] = CAPACIDAD_TOTAL - (ocupados_antes + 1)
     respuesta["capacidad"] = CAPACIDAD_TOTAL
 
+    logger.info(f"INGRESO patente={patente} hora_ingreso={respuesta['hora_ingreso']}")
+
     return jsonify(respuesta), 201
 
 
@@ -129,6 +204,7 @@ def ingreso():
 # Salida: se vuelve a anotar la patente, se calcula y se cobra
 # ---------------------------------------------------------------
 @app.route("/api/salida", methods=["POST"])
+@manejar_errores_db
 def salida():
     body = request.get_json(silent=True) or {}
     patente = normalizar_patente(body.get("patente", ""))
@@ -168,6 +244,8 @@ def salida():
         .execute()
     )
 
+    logger.info(f"SALIDA patente={patente} minutos_cobrados={minutos} valor_cobrado={valor}")
+
     return jsonify({
         **actualizado.data[0],
         "capacidad": CAPACIDAD_TOTAL,
@@ -179,6 +257,7 @@ def salida():
 # Lista de autos actualmente dentro + disponibilidad
 # ---------------------------------------------------------------
 @app.route("/api/activos", methods=["GET"])
+@manejar_errores_db
 def activos():
     resultado = (
         supabase.table("estacionamientos")
@@ -200,6 +279,7 @@ def activos():
 # Solo el conteo de disponibilidad (más liviano si no necesitas la lista)
 # ---------------------------------------------------------------
 @app.route("/api/disponibilidad", methods=["GET"])
+@manejar_errores_db
 def disponibilidad():
     ocupados = contar_ocupados()
     return jsonify({
@@ -207,6 +287,69 @@ def disponibilidad():
         "ocupados": ocupados,
         "disponibles": max(CAPACIDAD_TOTAL - ocupados, 0),
     }), 200
+
+
+# ---------------------------------------------------------------
+# Reporte en Excel: todos los registros cuyo ingreso cae dentro del
+# rango de fechas (calendario de ZONA_HORARIA), sea que ya hayan
+# salido o sigan activos.
+# ---------------------------------------------------------------
+@app.route("/api/reporte", methods=["GET"])
+@manejar_errores_db
+def reporte():
+    desde = request.args.get("desde", "")
+    hasta = request.args.get("hasta", "")
+
+    try:
+        desde_dt = datetime.fromisoformat(desde).replace(tzinfo=ZONA_HORARIA)
+        # "hasta" es un día completo: el límite real es el inicio del día siguiente
+        hasta_dt = datetime.fromisoformat(hasta).replace(tzinfo=ZONA_HORARIA) + timedelta(days=1)
+    except ValueError:
+        return jsonify({"error": "Indica 'desde' y 'hasta' con formato YYYY-MM-DD"}), 400
+
+    if hasta_dt <= desde_dt:
+        return jsonify({"error": "'hasta' debe ser igual o posterior a 'desde'"}), 400
+
+    resultado = (
+        supabase.table("estacionamientos")
+        .select("*")
+        .gte("hora_ingreso", desde_dt.astimezone(timezone.utc).isoformat())
+        .lt("hora_ingreso", hasta_dt.astimezone(timezone.utc).isoformat())
+        .order("hora_ingreso")
+        .execute()
+    )
+
+    libro = Workbook()
+    hoja = libro.active
+    hoja.title = "Estacionamiento"
+
+    encabezados = ["Patente", "Hora de ingreso", "Hora de salida", "Minutos cobrados", "Valor cobrado", "Estado"]
+    hoja.append(encabezados)
+    for columna, encabezado in enumerate(encabezados, start=1):
+        hoja.column_dimensions[get_column_letter(columna)].width = max(len(encabezado) + 2, 15)
+
+    for registro in resultado.data:
+        hoja.append([
+            registro["patente"],
+            formatear_para_excel(registro["hora_ingreso"]),
+            formatear_para_excel(registro["hora_salida"]),
+            registro["minutos_cobrados"],
+            registro["valor_cobrado"],
+            registro["estado"],
+        ])
+
+    buffer = BytesIO()
+    libro.save(buffer)
+    buffer.seek(0)
+
+    logger.info(f"REPORTE desde={desde} hasta={hasta} filas={len(resultado.data)}")
+
+    return send_file(
+        buffer,
+        as_attachment=True,
+        download_name=f"reporte_estacionamiento_{desde}_a_{hasta}.xlsx",
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
 
 if __name__ == "__main__":

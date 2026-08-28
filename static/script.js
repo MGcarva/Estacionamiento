@@ -145,3 +145,73 @@ async function cargarActivos() {
 // Cargar al abrir la página y refrescar cada 30 segundos
 cargarActivos();
 setInterval(cargarActivos, 30000);
+
+// ---------------------------------------------------------------
+// REPORTE EXCEL
+// ---------------------------------------------------------------
+const formReporte = document.getElementById("form-reporte");
+const inputDesde = document.getElementById("reporte-desde");
+const inputHasta = document.getElementById("reporte-hasta");
+const resultadoReporte = document.getElementById("resultado-reporte");
+
+function formatearFechaLocal(fecha) {
+  const anio = fecha.getFullYear();
+  const mes = String(fecha.getMonth() + 1).padStart(2, "0");
+  const dia = String(fecha.getDate()).padStart(2, "0");
+  return `${anio}-${mes}-${dia}`;
+}
+
+// Por defecto el rango es "hoy"
+inputDesde.value = formatearFechaLocal(new Date());
+inputHasta.value = formatearFechaLocal(new Date());
+
+document.querySelectorAll(".atajos-fecha button").forEach((boton) => {
+  boton.addEventListener("click", () => {
+    const ahora = new Date();
+    if (boton.dataset.rango === "hoy") {
+      inputDesde.value = formatearFechaLocal(ahora);
+      inputHasta.value = formatearFechaLocal(ahora);
+    } else if (boton.dataset.rango === "semana") {
+      const diasDesdeLunes = (ahora.getDay() + 6) % 7; // getDay(): domingo = 0
+      const inicioSemana = new Date(ahora);
+      inicioSemana.setDate(ahora.getDate() - diasDesdeLunes);
+      inputDesde.value = formatearFechaLocal(inicioSemana);
+      inputHasta.value = formatearFechaLocal(ahora);
+    } else if (boton.dataset.rango === "mes") {
+      const inicioMes = new Date(ahora.getFullYear(), ahora.getMonth(), 1);
+      inputDesde.value = formatearFechaLocal(inicioMes);
+      inputHasta.value = formatearFechaLocal(ahora);
+    }
+  });
+});
+
+formReporte.addEventListener("submit", async (evento) => {
+  evento.preventDefault();
+  const desde = inputDesde.value;
+  const hasta = inputHasta.value;
+  if (!desde || !hasta) return;
+
+  try {
+    const respuesta = await fetch(`/api/reporte?desde=${desde}&hasta=${hasta}`);
+
+    if (!respuesta.ok) {
+      const datos = await respuesta.json();
+      mostrarResultado(resultadoReporte, datos.error, "error");
+      return;
+    }
+
+    const blob = await respuesta.blob();
+    const url = URL.createObjectURL(blob);
+    const enlace = document.createElement("a");
+    enlace.href = url;
+    enlace.download = `reporte_estacionamiento_${desde}_a_${hasta}.xlsx`;
+    document.body.appendChild(enlace);
+    enlace.click();
+    enlace.remove();
+    URL.revokeObjectURL(url);
+
+    mostrarResultado(resultadoReporte, "✅ Reporte descargado.", "ok");
+  } catch (error) {
+    mostrarResultado(resultadoReporte, "No se pudo conectar con el servidor.", "error");
+  }
+});

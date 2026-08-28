@@ -63,6 +63,25 @@
       </table>
       <p id="sin-activos" class="ayuda" style="display:none;">No hay vehículos dentro en este momento.</p>
     </section>
+
+    <!-- REPORTE EXCEL -->
+    <section class="tarjeta tarjeta-reporte">
+      <h2>Reporte de vehículos</h2>
+      <p class="ayuda">Elige el rango de fechas y descarga el detalle en Excel.</p>
+      <form id="form-reporte">
+        <div class="rango-fechas">
+          <label>Desde <input type="date" id="reporte-desde" required /></label>
+          <label>Hasta <input type="date" id="reporte-hasta" required /></label>
+        </div>
+        <div class="atajos-fecha">
+          <button type="button" data-rango="hoy">Hoy</button>
+          <button type="button" data-rango="semana">Esta semana</button>
+          <button type="button" data-rango="mes">Este mes</button>
+        </div>
+        <button type="submit">Descargar Excel</button>
+      </form>
+      <div id="resultado-reporte" class="resultado"></div>
+    </section>
   </main>
 
   <script src="script.js"></script>
